@@ -38,39 +38,100 @@ TYPES = {
 }
 
 
-def youtube(url):
-    u = urlsplit(url)
-    if u.hostname == "youtu.be":
-        vid = u.path.strip("/")
-    elif u.hostname in (
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-    ):
-        vid = parse_qs(u.query).get("v", [""])[0] or re.sub(
-            "^/(shorts|embed|live)/", "", u.path
-        )
+def video_id(url):
+    url=url.strip()
+    u=urlsplit(url if "://" in url else "https://"+url)
+    path=u.path.strip("/")
+    if u.scheme not in ("http","https"):
+        raise ValueError("Use a YouTube video link.")
+    if u.hostname in ("youtu.be","www.youtu.be"):
+        vid=path
+    elif u.hostname in ("youtube.com","www.youtube.com","m.youtube.com","music.youtube.com",
+                        "www.youtube-nocookie.com","youtube-nocookie.com"):
+        vid=parse_qs(u.query).get("v",[""])[0] or re.sub(r"^(shorts|embed|live|v)/","",path)
     else:
-        vid = ""
-    if not re.fullmatch(r"[\w-]{11}", vid, re.ASCII):
-        raise ValueError("Enter a full YouTube video URL including https://.")
+        vid=""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}",vid):
+        raise ValueError("Paste a single YouTube video link, not a channel or playlist.")
+    return vid
+
+
+def backup_key():
     try:
-        tracks = YouTubeTranscriptApi().list(vid)
-        track = min(
-            tracks,
-            key=lambda t: (
-                t.language_code.split("-")[0] not in ("en", "ur", "hi"),
-                t.is_generated,
-            ),
-        )
-        return "\n".join(
-            f"[{int(x.start)//60}:{int(x.start)%60:02}] {x.text}" for x in track.fetch()
-        )
-    except Exception:
-        raise ValueError(
-            "Captions unavailable or YouTube blocked this server. Paste the transcript or upload an authorized audio copy."
-        ) from None
+        return os.getenv("SUPADATA_API_KEY") or st.secrets.get("SUPADATA_API_KEY","")
+    except (FileNotFoundError,KeyError):
+        return ""
+
+
+def backup_transcript(vid,mode):
+    endpoint="https://api.supadata.ai/v1/transcript"
+    headers={"x-api-key":backup_key()}
+    if not headers["x-api-key"]:
+        raise ValueError("Set SUPADATA_API_KEY in Streamlit Secrets to enable backup.")
+    url=endpoint
+    params={"url":"https://www.youtube.com/watch?v="+vid,"text":"true","mode":mode}
+    for attempt in range(21):
+        response=requests.get(url,params=params,headers=headers,timeout=(5,35),allow_redirects=False)
+        if response.status_code not in (200,202):
+            raise ValueError({401:"Check SUPADATA_API_KEY in Secrets.",402:"Backup credits exhausted.",
+                              429:"Backup quota reached. Try again later."}.get(response.status_code,
+                               f"Backup unavailable (HTTP {response.status_code}). Use Paste transcript."))
+        data=response.json()
+        if data.get("status")=="failed":
+            raise ValueError("The backup service could not transcribe this video. Use Paste transcript.")
+        payload=data.get("result") or data
+        content=payload.get("content") if isinstance(payload,dict) else payload
+        if isinstance(content,list):
+            content="\n".join(x.get("text","") for x in content if isinstance(x,dict))
+        if isinstance(content,str) and content.strip():
+            return content.strip()
+        if attempt==0:
+            job=str(data.get("jobId",""))
+            if not re.fullmatch(r"[\w-]+",job):
+                raise ValueError("Backup returned no speech or captions. Try Paste transcript.")
+            url=endpoint+"/"+job
+            params=None
+        if data.get("status")=="completed":
+            raise ValueError("No speech detected in the video.")
+        time.sleep(3)
+    raise ValueError("The backup job is still processing. Check Supadata before submitting again.")
+
+
+def youtube(url,mode="direct"):
+    vid=video_id(url)
+    reason="No usable caption tracks were found."
+    try:
+        with requests.Session() as client:
+            def timeout_request(request,**kwargs):
+                kwargs["timeout"]=kwargs.get("timeout") or (5,15)
+                return requests.Session.send(client,request,**kwargs)
+            client.send=timeout_request
+            tracks=YouTubeTranscriptApi(http_client=client).list(vid)
+            ordered=sorted(tracks,key=lambda t:(t.language_code.split("-")[0] not in ("en","ur","hi"),t.is_generated))
+            for track in ordered[:5]:
+                try:
+                    transcript="\n".join(f"[{int(x.start)//60}:{int(x.start)%60:02}] {x.text.strip()}"
+                                         for x in track.fetch() if x.text.strip())
+                    if transcript:
+                        return transcript
+                except Exception as exc:
+                    if type(exc).__name__ in ("IpBlocked","RequestBlocked"):
+                        raise
+                    reason=f"Caption downloads failed ({type(exc).__name__})."
+    except Exception as exc:
+        err=type(exc).__name__
+        if err in ("VideoUnavailable","VideoUnplayable","AgeRestricted","InvalidVideoId"):
+            raise ValueError("The video is restricted or unavailable. Check access or paste a transcript you may use.") from None
+        reason={"IpBlocked":"YouTube blocked the hosting server’s IP.",
+                "RequestBlocked":"YouTube blocked the caption request.",
+                "TranscriptsDisabled":"YouTube did not provide captions for this video.",
+                "NoTranscriptFound":"No captions were found.",
+                "YouTubeRequestFailed":"YouTube did not complete the request.",
+                "ReadTimeout":"YouTube took too long to respond."}.get(err,f"Caption access failed ({err}).")
+    if mode in ("native","auto"):
+        st.caption(reason+" Trying Supadata…")
+        return backup_transcript(vid,mode)
+    raise ValueError(reason+" Select Paste transcript above, or use Audio with an authorized recording.") from None
 
 
 def website(url):
@@ -310,13 +371,13 @@ def word_copy(text):
     return out.getvalue()
 
 
-def extract(kind, value, name, key, language="eng+urd", force=False, ocr=False, progress=None, issues=None):
+def extract(kind, value, name, key, language="eng+urd", force=False, ocr=False, progress=None, issues=None, youtube_mode="direct"):
     if kind == "Pasted text":
         return value
     if kind == "Website link":
         return website(value)
     if kind == "YouTube link":
-        return youtube(value)
+        return value if youtube_mode=="paste" else youtube(value,youtube_mode)
     if len(value) > 24_000_000:
         raise ValueError("Please upload a file under 24 MB.")
     stream = io.BytesIO(value)
@@ -529,6 +590,7 @@ def main():
         st.html('<div class="step"><b>01</b>Choose a source</div>')
         kind = st.radio("Choose a source", list(SOURCES), format_func=SOURCES.__getitem__,
                         key="sources", horizontal=True, label_visibility="collapsed")
+        youtube_mode="direct"
         name = ""
         if kind == "Pasted text":
             value = st.text_area(
@@ -538,11 +600,24 @@ def main():
             ).strip()
         elif kind.endswith("link"):
             value = st.text_input(kind, placeholder="https://…").strip()
-            st.caption(
-                "Uses available captions only."
-                if kind == "YouTube link"
-                else "Public HTML pages only. For login or JavaScript pages, paste the text."
-            )
+            if kind=="YouTube link":
+                link=value
+                options={"Automatic":"direct","Paste transcript":"paste"}
+                if backup_key():
+                    options.update({"Caption backup":"native","AI transcription backup":"auto"})
+                youtube_mode=options[st.radio("Transcript source",list(options),horizontal=True)]
+                if youtube_mode=="paste":
+                    st.caption("Open the video description → Show transcript. Copy the transcript here. The link is optional.")
+                    value=st.text_area("Video transcript",height=165,key="ytpaste_"+hashlib.sha256(link.encode()).hexdigest()).strip()
+                elif youtube_mode in ("native","auto"):
+                    st.caption("If direct captions fail, the public video URL goes to Supadata. Credits may apply. AI mode may transcribe audio. Use only authorized content.")
+                else:
+                    st.caption("Tries available captions. If access fails, choose Paste transcript.")
+                    if not backup_key():
+                        with st.expander("Optional automatic backup"):
+                            st.write("Add SUPADATA_API_KEY in Streamlit Secrets to enable backup choices. A separate service with usage limits.")
+            else:
+                st.caption("Public HTML pages only. For login or JavaScript pages, paste the text.")
         else:
             if (
                 kind == "Audio recording"
@@ -593,7 +668,7 @@ def main():
                      disabled=not ((key or not needs_key) and value and (q or not task.startswith("Ask"))))
     state = st.session_state
     identity = (
-        kind, language, force, ocr and kind=="Image",
+        kind, language, force, ocr and kind=="Image", youtube_mode,
         hashlib.sha256(
             value if isinstance(value, bytes) else value.encode()
         ).hexdigest(),
@@ -614,7 +689,7 @@ def main():
                         bar.progress((i-1)/total,text=f"{'Scanning' if scan else 'Reading'} page {i} of {total}")
                     state.issues=[]
                     try:
-                        source=extract(kind,value,name,key,language,force,ocr,progress if bar else None,state.issues).strip()
+                        source=extract(kind,value,name,key,language,force,ocr,progress if bar else None,state.issues,youtube_mode).strip()
                     finally:
                         if bar is not None: bar.empty()
                     if not source:
