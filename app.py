@@ -28,12 +28,13 @@ TASKS = {
     "Prepare presentation": """Design 3–6 minimal slides matching the source tone and audience.
 Return only JSON {"theme":"technical","slides":[{"layout":"cover","title":"...","subtitle":"..."}]}.
 Choose theme business, technical, education, environment, creative, heritage, health or general.
-Use a concise opening cover. Then choose the most useful layouts for the evidence, no repeated filler.
-Every content slide needs title (max 55 characters) and bullets (2–3 short strings 'Heading | explanation', each under 85 characters including a heading under 22). These bullets are a fallback if visuals cannot be rendered.
-Optional takeaway under 85 characters adds context. Use these exact layout names and fields:
-blocks for concepts, recommendations or steps. For 4 blocks keep each under 65 characters.
-table for text comparisons or mixed units: headers (2–4 strings), rows (2–5 arrays of equally many short cells, max 28 characters per cell).
-bar for comparing categories, line for time trends: labels (2–6 short strings), values (same length JSON numbers copied directly from source), unit (short shared measure). Percentages use 25 for 25%. No fabricated data, unrelated metrics, IDs or dates as measures. Use charts only if comparable numbers exist. Never invent a trend. Prefer a chart over listing several comparable quantities. No markdown. Keep JSON keys, layout and theme in English. Translate only visible text.""",
+Start with a concise cover. Default every remaining slide to layout "text". An entirely text-only presentation is ideal for narrative documents, letters, policies, explanations, instructions and recommendations. Never add visuals for variety or decoration. Do not pad the deck.
+Each content slide has a short informative title (55 characters max) and bullets (1–3 short natural sentences, each under 105 characters). No forced headings. Keep these sentences meaningful even if a proposed visual is dropped. Do not repeat the title or use filler.
+Only depart from text if the reader needs to see a specific relationship that cannot be conveyed as clearly in one or two sentences. For each exception provide "purpose" as below and "evidence" as an exact contiguous excerpt from the supplied source, max 500 characters, showing that relationship. Do not translate the evidence. If unsure, use text.
+- table, purpose "multi_attribute_comparison": only for comparing at least two named alternatives on at least two shared attributes where precise lookup matters. Supply headers (3–4 strings) and rows (2–5 arrays of equal length, max 28 characters per cell). Never tabulate a simple list, facts, or a single comparison.
+- bar, purpose "category_comparison", or line, purpose "time_trend": only if the main point requires comparing 3–6 explicitly reported measurements with the same unit, in distinct categories or chronological periods respectively. Supply labels, values (JSON numbers in source order), and unit. Use 25 for 25%. No identifiers, unrelated figures, or invented values. A single change or two figures belong in text.
+- blocks, purpose "dependent_stages": only for 3–4 explicitly linked stages where order matters. Use bullets formatted as 'Stage | short detail' under 65 characters. Never use blocks for general points.
+Keep JSON keys, purpose, layout and theme in English. Translate visible text only. No markdown.""",
     "Generate questions and answers": "Write up to 8 distinct study questions with concise answers supported by the source.",
     "Translate into Urdu": "Translate the entire passage into natural Urdu script. Preserve structure, names and numbers. No summary or commentary.",
     "Ask questions about the content": "Answer the question from the source. Include a short supporting quote or available page or timestamp. If unsupported say so.",
@@ -431,13 +432,19 @@ def deck(raw, source="", kind="", value=None):
     def chart_values(item):
         labels=item.get("labels")
         nums=item.get("values")
-        if not isinstance(labels,list) or not isinstance(nums,list) or not 2<=len(nums)==len(labels)<=6:
+        if not isinstance(labels,list) or not isinstance(nums,list) or not 3<=len(nums)==len(labels)<=6:
             return None
         try:
             vals=[float(str(n).replace(",","").strip().rstrip("%")) for n in nums]
             if not any(vals) or not all(math.isfinite(n) and abs(n)<1e15 for n in vals): return None
             # Reject numbers absent from the source, allowing thousands separators.
-            if source and any(n not in numbers for n in vals): return None
+            if len(set(vals))<2 or not clean(item.get("unit")): return None
+            if len(set(clean(x).casefold() for x in labels))!=len(labels): return None
+            if any(n not in numbers for n in vals): return None
+            local=[float(x.replace("−","-")) for x in re.findall(r"[-+−]?\d+(?:\.\d+)?",re.sub(r"(?<=\d),(?=\d{3}\b)","",evidence))]
+            for v in vals:
+                if v not in local: return None
+                local.remove(v)
             if any(not clean(x) or len(clean(x))>32 for x in labels): return None
             return vals
         except (TypeError,ValueError):
@@ -445,17 +452,26 @@ def deck(raw, source="", kind="", value=None):
     numbers=set()
     for n in re.findall(r"[-+−]?\d+(?:\.\d+)?",re.sub(r"(?<=\d),(?=\d{3}\b)","",source)):
         numbers.add(float(n.replace("−","-")))
+    normalized_source=clean(source).casefold()
     for i,item in enumerate(pages,1):
         title=clean(item.get("title"))
         if not title or len(title)>115: raise ValueError("Please regenerate with shorter slide titles.")
-        layout=item.get("layout","blocks")
+        layout=item.get("layout","text")
+        # A suggested visual must pass a second check against the original input.
+        if layout not in ("cover","text"):
+            evidence=clean(item.get("evidence"))
+            purpose={"table":"multi_attribute_comparison","bar":"category_comparison",
+                     "line":"time_trend","blocks":"dependent_stages"}.get(layout)
+            if (not purpose or item.get("purpose")!=purpose or len(evidence)<10
+                    or evidence.casefold() not in normalized_source):
+                layout="text"
         points=[clean(v) for v in (item.get("bullets") or []) if clean(v)]
         note=clean(item.get("subtitle") or item.get("takeaway"))
         slide=prs.slides.add_slide(prs.slide_layouts[6])
         fill(slide.background,white)
         preview.append("## "+title)
         if note: preview.append(note)
-        if points: preview.append("\n".join("- "+p for p in points))
+
         if layout=="cover" and i==1:
             rect(0,0,13.333,7.5,tint(.055))
             rect(9.35,0,4,7.5,accent)
@@ -522,7 +538,7 @@ def deck(raw, source="", kind="", value=None):
             continue
         head=item.get("headers") or []
         rows=item.get("rows") or []
-        if layout=="table" and isinstance(head,list) and 2<=len(head)<=4 and 1<=len(rows)<=5 and all(isinstance(r,list) and len(r)==len(head) for r in rows):
+        if layout=="table" and isinstance(head,list) and 3<=len(head)<=4 and isinstance(rows,list) and 2<=len(rows)<=5 and all(isinstance(r,list) and len(r)==len(head) and all(0<len(clean(c))<=35 for c in r) for r in rows) and len({clean(r[0]).casefold() for r in rows})==len(rows) and len({clean(c).casefold() for c in head})==len(head):
             grid=[head]+rows
             table=slide.shapes.add_table(len(grid),len(head),Inches(.76),Inches(top),Inches(11.78),Inches(height)).table
             for r,row in enumerate(grid):
@@ -535,10 +551,26 @@ def deck(raw, source="", kind="", value=None):
                     fill(cell,accent if not r else tint(.095 if r%2 else .035))
                     write(cell.text_frame,v,11.78/len(head)-.32,height/len(grid)-.06,19,white if not r else ink,not r or not k)
             continue
-        if not points: points=[note or title]
+        if not points:
+            if note: continue
+            raise ValueError("A slide lacked supporting text. Please generate again.")
         if len(points)>4 or any(len(x)>175 for x in points):
             raise ValueError("Please regenerate with up to four short points per slide.")
         n=len(points)
+        preview.append("\n".join("- "+p.replace(" | "," — ") for p in points))
+        if layout!="blocks" or n not in (3,4) or not all(" | " in p and len(p)<=75 for p in points):
+            # Whitespace and typography alone for ordinary content.
+            row_height=min(1.42,height/n)
+            for j,text in enumerate(points):
+                line=text.replace(" | "," — ")
+                rtl=bool(re.search(r"[\u0600-\u06ff]",line))
+                if n==1:
+                    box(.76,top+.12,11.45,2.35,line,28,ink)
+                else:
+                    y=top+j*row_height
+                    box(12.25 if rtl else .76,y,.28,row_height,"•",23,accent,True,True)
+                    box(.76 if rtl else 1.18,y,11.34,row_height,line,22,ink)
+            continue
         cols=2 if n==4 else n
         width=(11.83-.22*(cols-1))/cols
         h=(height-.2)/2 if n==4 else height
