@@ -376,11 +376,95 @@ def deck(raw):
     return "\n\n".join(preview), out.getvalue()
 
 
+SOURCES = {
+    "Pasted text": ":material/content_paste: Paste text",
+    "YouTube link": ":material/smart_display: YouTube",
+    "PDF document": ":material/picture_as_pdf: PDF",
+    "Website link": ":material/language: Website",
+    "Audio recording": ":material/graphic_eq: Audio",
+    "Image": ":material/image: Image",
+    "Word document": ":material/description: Word",
+}
+OUTPUTS = {
+    "Summarize": ":material/short_text: Summarize",
+    "Explain like I am five": ":material/lightbulb: Explain like I’m 5",
+    "Extract important information": ":material/key: Extract key facts",
+    "Generate action points": ":material/checklist: Action points",
+    "Prepare presentation": ":material/co_present: Create slides",
+    "Generate questions and answers": ":material/quiz: Generate Q&A",
+    "Translate into Urdu": ":material/translate: Translate to Urdu",
+    "Ask questions about the content": ":material/forum: Ask a question",
+}
+
+STYLE = """
+<style>
+.st-key-sources,.st-key-outputs,.st-key-sources .stRadio,.st-key-outputs .stRadio {width:100%!important;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label > :not(:has(p)):not(input) {position:absolute!important; opacity:0; width:1px!important;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label > :has(p) {padding:0!important;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] p span {font-size:20px!important;}
+:is(.st-key-sources,.st-key-outputs) label[data-testid="stRadioOption"]>div>div:first-child:not(:has(p)) {display:none!important;}
+:is(.st-key-sources,.st-key-outputs) label[data-testid="stRadioOption"]>div {justify-content:center;}
+.stMainBlockContainer {max-width:1100px; padding:3.7rem 2rem 3rem;}
+.stApp {background:linear-gradient(155deg,#eff6ff 0%,#f7f8fc 48%,#edf9f7 100%);}
+header[data-testid="stHeader"] {background:transparent;}
+.brand {display:flex;align-items:center;gap:12px;margin-bottom:6px;}
+.mark {display:grid;place-items:center;background:linear-gradient(140deg,#5647e8,#3730a3);
+ color:white;width:48px;height:48px;border-radius:15px;font-size:32px;box-shadow:0 5px 14px #5146ce26;}
+.wordmark {font:800 30px/1.1 sans-serif;letter-spacing:-1.4px;color:#15213c;}
+.wordmark span {color:#5647e8;}
+.motto {font-size:15px;color:#53617c;margin-top:4px;}
+.st-key-sourcePanel,.st-key-taskPanel {
+ background:white;border:1px solid #dee4ef;border-radius:20px;padding:20px 24px;
+ box-shadow:0 5px 20px #26356406;}
+.step {display:flex;align-items:center;gap:10px;font-size:19px;font-weight:700;letter-spacing:-.45px;color:#18243e;}
+.step b {font-size:12px;padding:4px 8px;border-radius:8px;background:#eeecff;color:#5143cc;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] {
+ display:grid!important; grid-template-columns:repeat(7,minmax(0,1fr));gap:9px;}
+.st-key-outputs [role=radiogroup] {grid-template-columns:repeat(4,minmax(0,1fr));}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label {
+ width:100%; margin:0!important; min-height:49px; padding:9px 10px!important;
+ background:#fafbfe; color:#31405f; border:1px solid #dfe5ef;
+ border-radius:12px; justify-content:center; transition:background .15s,border-color .15s;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label>div:first-child {
+ position:absolute;opacity:0;width:1px;height:1px;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label>div:last-child {padding:0!important;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] p {
+ display:flex;align-items:center;gap:8px;font-size:15px;font-weight:550;color:inherit;line-height:1.3;}
+.st-key-sources [role=radiogroup] p {flex-direction:column;gap:5px;font-size:14px;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label:hover {background:#f3f2ff;border-color:#9389ed;}
+:is(.st-key-sources,.st-key-outputs) [role=radiogroup] label:has(input:checked) {
+ color:#4335c7;background:#efedff;border-color:#6457e7;box-shadow:inset 0 0 0 1px #6457e7;}
+:is(.st-key-sources,.st-key-outputs) label:has(input:focus-visible) {outline:3px solid #119c99;outline-offset:2px;}
+.st-key-taskPanel button[kind=primary] {background:#5143d9;color:white;border:0;border-radius:12px;min-height:48px;}
+.st-key-taskPanel button[kind=primary]:disabled {background:#e5e3fb;color:#605b89;}
+.st-key-taskPanel button[kind=primary]:enabled:hover {background:#372aad;}
+@media(max-width:870px){
+ .st-key-sources [role=radiogroup] {grid-template-columns:repeat(4,minmax(0,1fr));}
+ .st-key-outputs [role=radiogroup] {grid-template-columns:repeat(2,minmax(0,1fr));}
+}
+@media(max-width:600px){
+ .stMainBlockContainer {padding:3.6rem .75rem 2rem;}
+ .st-key-sourcePanel,.st-key-taskPanel {padding:14px 10px;}
+ :is(.st-key-sources,.st-key-outputs) [role=radiogroup] {gap:6px;}
+ :is(.st-key-sources,.st-key-outputs) [role=radiogroup] label {padding:7px 3px!important;}
+ :is(.st-key-sources,.st-key-outputs) [role=radiogroup] p {font-size:13px;gap:4px;}
+ .motto {font-size:12px;}
+}
+@media(prefers-color-scheme:dark){
+ .stApp {background:transparent;}
+ .st-key-sourcePanel,.st-key-taskPanel {background:transparent;border-color:#80859d66;}
+ .wordmark,.step,.motto {color:inherit;}
+ .wordmark span {color:#867bf6;}
+}
+</style>
+"""
+
 def main():
-    st.set_page_config(page_title="Briefly AI", page_icon="✦", layout="centered")
-    st.markdown("**:green[✦  BRIEFLY AI]**")
-    st.title("Upload Anything. Understand Everything.")
-    st.caption("One source at a time  ·  English, Urdu & Roman Urdu")
+    st.set_page_config(page_title="Briefly AI", page_icon="✦", layout="wide")
+    st.html(STYLE)
+    st.html("""<div class="brand"><div class="mark">✦</div><div>
+    <div class="wordmark">Briefly <span>AI</span></div>
+    <div class="motto">Upload Anything. Understand Everything.</div></div></div>""")
     key = os.getenv("GROQ_API_KEY")
     if not key:
         try:
@@ -391,14 +475,15 @@ def main():
         st.info(
             'Add GROQ_API_KEY = "your_key" in Streamlit Secrets to enable generation.'
         )
-    with st.container(border=True):
-        st.subheader("1  Choose a source")
-        kind = st.selectbox("Input type", list(TYPES), index=6)
+    with st.container(key="sourcePanel"):
+        st.html('<div class="step"><b>01</b>Choose a source</div>')
+        kind = st.radio("Choose a source", list(SOURCES), format_func=SOURCES.__getitem__,
+                        key="sources", horizontal=True, label_visibility="collapsed")
         name = ""
         if kind == "Pasted text":
             value = st.text_area(
                 "Your text",
-                height=165,
+                height=100, label_visibility="collapsed",
                 placeholder="Paste an article, letter or meeting notes…",
             ).strip()
         elif kind.endswith("link"):
@@ -426,9 +511,10 @@ def main():
             value = file.getvalue() if file else b""
             if file:
                 name = file.name
-    with st.container(border=True):
-        st.subheader("2  Choose an output")
-        task = st.selectbox("What would you like?", list(TASKS))
+    with st.container(key="taskPanel"):
+        st.html('<div class="step"><b>02</b>What would you like to do?</div>')
+        task = st.radio("What would you like to do?", list(OUTPUTS), format_func=OUTPUTS.__getitem__,
+                        key="outputs", horizontal=True, label_visibility="collapsed")
         q = (
             st.text_input("Your question", max_chars=500).strip()
             if task.startswith("Ask")
@@ -445,10 +531,10 @@ def main():
         )
         model = b.selectbox("Groq model", ["openai/gpt-oss-20b", "openai/gpt-oss-120b"])
         st.caption(
-            "Content goes to Groq for processing. Use only material you have permission to share. Long inputs may require several calls."
+            "Groq processes your content. Share only authorized material. Long inputs may take several calls."
         )
         go = st.button(
-            "Generate →",
+            "Generate  →",
             type="primary",
             use_container_width=True,
             disabled=not (key and value and (q or not task.startswith("Ask"))),
