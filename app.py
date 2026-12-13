@@ -25,7 +25,15 @@ TASKS = {
     "Explain like I am five": "Use short, simple sentences and a clearly labelled everyday analogy.",
     "Extract important information": "Group key facts, names, numbers, dates, decisions and unresolved issues.",
     "Generate action points": "Make a Markdown table of actions, owners, deadlines and status. Mark missing fields as unspecified. Separate suggested actions from explicit assignments.",
-    "Prepare presentation": 'Return only a JSON object {"slides":[{"title":"...","bullets":["..."]}]}. Make 3 to 6 distinct slides with short titles and 1 to 4 bullets per slide. Keep titles under 55 characters and bullets under 100 characters. Use plain text.',
+    "Prepare presentation": """Design 3–6 minimal slides matching the source tone and audience.
+Return only JSON {"theme":"technical","slides":[{"layout":"cover","title":"...","subtitle":"..."}]}.
+Choose theme business, technical, education, environment, creative, heritage, health or general.
+Use a concise opening cover. Then choose the most useful layouts for the evidence, no repeated filler.
+Every content slide needs title (max 55 characters) and bullets (2–3 short strings 'Heading | explanation', each under 85 characters including a heading under 22). These bullets are a fallback if visuals cannot be rendered.
+Optional takeaway under 85 characters adds context. Use these exact layout names and fields:
+blocks for concepts, recommendations or steps. For 4 blocks keep each under 65 characters.
+table for text comparisons or mixed units: headers (2–4 strings), rows (2–5 arrays of equally many short cells, max 28 characters per cell).
+bar for comparing categories, line for time trends: labels (2–6 short strings), values (same length JSON numbers copied directly from source), unit (short shared measure). Percentages use 25 for 25%. No fabricated data, unrelated metrics, IDs or dates as measures. Use charts only if comparable numbers exist. Never invent a trend. Prefer a chart over listing several comparable quantities. No markdown. Keep JSON keys, layout and theme in English. Translate only visible text.""",
     "Generate questions and answers": "Write up to 8 distinct study questions with concise answers supported by the source.",
     "Translate into Urdu": "Translate the entire passage into natural Urdu script. Preserve structure, names and numbers. No summary or commentary.",
     "Ask questions about the content": "Answer the question from the source. Include a short supporting quote or available page or timestamp. If unsupported say so.",
@@ -328,54 +336,232 @@ def generate(key, model, source, task, language, q):
     )
 
 
-def deck(raw):
-    slides = json.loads(raw)["slides"]
-    if not isinstance(slides, list) or not 1 <= len(slides) <= 10:
-        raise ValueError("Invalid slides. Generate again.")
-    prs = Presentation()
-    prs.slide_width = Inches(13.33)
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION
+from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+from collections import Counter
+import math, textwrap, colorsys
 
-    def box(x, y, w, h, text, size, color, bold=False):
-        frame = slide.shapes.add_textbox(
-            Inches(x), Inches(y), Inches(w), Inches(h)
-        ).text_frame
-        frame.word_wrap = True
-        p = frame.paragraphs[0]
-        p.text = text
-        p.font.size = Pt(size)
-        p.font.bold = bold
-        p.font.color.rgb = RGBColor.from_string(color)
 
-    preview = []
-    for i, item in enumerate(slides, 1):
-        title, points = item["title"], item["bullets"]
-        if (
-            not isinstance(points, list)
-            or not 1 <= len(points) <= 4
-            or len(title) > 90
-            or any(len(x) > 160 for x in points)
-        ):
-            raise ValueError("Slide text too long. Please generate again.")
-        slide = prs.slides.add_slide(prs.slide_layouts[6])
-        box(0.8, 0.4, 11, 0.4, f"BRIEFLY AI     /     {i:02d}", 14, "04786F", True)
-        box(0.8, 1, 11.7, 1.4, title, 30, "162B46", True)
-        for j, line in enumerate(points):
-            box(0.8, 2.55 + j * 1.12, 0.6, 0.6, f"{j+1:02d}", 16, "04786F", True)
-            box(
-                1.55,
-                2.48 + j * 1.12,
-                11,
-                1.1,
-                line,
-                18 if len(line) > 95 else 21,
-                "253E57",
-            )
-        preview.append("## " + title + "\n" + "\n".join("- " + x for x in points))
-    out = io.BytesIO()
+def document_colour(kind, value):
+    """Best-effort colour hint, independent of content extraction."""
+    counts = Counter()
+    try:
+        if kind == "PDF document":
+            reader = PdfReader(io.BytesIO(value))
+            for page in reader.pages[:3]:
+                stream = page.get_contents()
+                if stream:
+                    for args, op in stream.operations:
+                        if op in (b"rg", b"RG") and len(args)==3:
+                            counts[tuple(round(float(x)*255) for x in args)] += 1
+        elif kind == "Word document":
+            with zipfile.ZipFile(io.BytesIO(value)) as z:
+                for f in ["word/document.xml","word/styles.xml"]:
+                    if f in z.namelist():
+                        for c in re.findall(rb'(?:w:color w:val|w:fill)="([a-fA-F0-9]{6})"',z.read(f)):
+                            counts[tuple(bytes.fromhex(c.decode()))] += 1
+        elif kind == "Image":
+            img=Image.open(io.BytesIO(value))
+            img.thumbnail((150,150))
+            for n,c in img.convert("RGB").quantize(12).convert("RGB").getcolors():
+                counts[c]+=n
+        for rgb,_ in counts.most_common():
+            if min(rgb)<0 or max(rgb)>255 or max(rgb)-min(rgb)<45:
+                continue
+            h,l,s=colorsys.rgb_to_hls(*(x/255 for x in rgb))
+            if .15<l<.85:
+                return "".join(f"{round(v*255):02X}" for v in colorsys.hls_to_rgb(h,.43 if h>.56 else .32,min(.82,s)))
+    except Exception:
+        pass
+    return None
+
+
+def deck(raw, source="", kind="", value=None):
+    data=json.loads(raw)
+    pages=data["slides"]
+    if not isinstance(pages,list) or not 1<=len(pages)<=10:
+        raise ValueError("Please generate the slides again.")
+    accent=document_colour(kind,value) or {
+        "environment":"087959","health":"007773","education":"5542CA",
+        "business":"2458AB","technical":"08689E","creative":"A33161",
+        "heritage":"98491C"}.get(str(data.get("theme")),"5241CE")
+    def tint(amount):
+        return "".join(f"{round(255*(1-amount)+v*amount):02X}" for v in bytes.fromhex(accent))
+    ink,white,muted="14223C","FFFFFF","485972"
+    prs=Presentation()
+    prs.slide_width,prs.slide_height=Inches(13.333),Inches(7.5)
+    preview=[]
+    def clean(v):
+        return " ".join(str(v or "").split()) if v!=0 else "0"
+    def fill(obj,col):
+        obj.fill.solid()
+        obj.fill.fore_color.rgb=RGBColor.from_string(col)
+    def rect(x,y,w,h,c):
+        r=slide.shapes.add_shape(MSO_SHAPE.RECTANGLE,*map(Inches,(x,y,w,h)))
+        fill(r,c)
+        r.line.fill.background()
+        r.shadow.inherit=False
+        for effect in r._element.xpath("./p:style/a:effectRef"):
+            effect.set("idx","0")
+    def write(frame,text,w,h,sz,c,bold=False,centre=False):
+        text=clean(text)
+        rtl=bool(re.search(r"[\u0600-\u06ff]",text))
+        while sz>10:
+            lines=textwrap.wrap(text,max(1,int(w*72/(sz*(.64 if bold else .57)))))
+            if len(lines)*sz*(1.68 if rtl else 1.3)<=h*72: break
+            sz-=1
+        frame.clear()
+        frame.word_wrap=True
+        frame.vertical_anchor=MSO_ANCHOR.MIDDLE
+        p=frame.paragraphs[0]
+        p.text=text
+        p.alignment=PP_ALIGN.CENTER if centre else PP_ALIGN.RIGHT if rtl else PP_ALIGN.LEFT
+        if rtl: p._p.get_or_add_pPr().set("rtl","1")
+        p.font.name="Arial" if rtl else "Calibri"
+        p.font.size=Pt(sz)
+        p.font.bold=bold
+        p.font.color.rgb=RGBColor.from_string(c)
+        p.space_before=p.space_after=Pt(0)
+    def box(x,y,w,h,text,sz,c=ink,bold=False,centre=False):
+        f=slide.shapes.add_textbox(*map(Inches,(x,y,w,h))).text_frame
+        f.margin_left=f.margin_top=f.margin_bottom=f.margin_right=0
+        write(f,text,w,h,sz,c,bold,centre)
+    def chart_values(item):
+        labels=item.get("labels")
+        nums=item.get("values")
+        if not isinstance(labels,list) or not isinstance(nums,list) or not 2<=len(nums)==len(labels)<=6:
+            return None
+        try:
+            vals=[float(str(n).replace(",","").strip().rstrip("%")) for n in nums]
+            if not any(vals) or not all(math.isfinite(n) and abs(n)<1e15 for n in vals): return None
+            # Reject numbers absent from the source, allowing thousands separators.
+            if source and any(n not in numbers for n in vals): return None
+            if any(not clean(x) or len(clean(x))>32 for x in labels): return None
+            return vals
+        except (TypeError,ValueError):
+            return None
+    numbers=set()
+    for n in re.findall(r"[-+−]?\d+(?:\.\d+)?",re.sub(r"(?<=\d),(?=\d{3}\b)","",source)):
+        numbers.add(float(n.replace("−","-")))
+    for i,item in enumerate(pages,1):
+        title=clean(item.get("title"))
+        if not title or len(title)>115: raise ValueError("Please regenerate with shorter slide titles.")
+        layout=item.get("layout","blocks")
+        points=[clean(v) for v in (item.get("bullets") or []) if clean(v)]
+        note=clean(item.get("subtitle") or item.get("takeaway"))
+        slide=prs.slides.add_slide(prs.slide_layouts[6])
+        fill(slide.background,white)
+        preview.append("## "+title)
+        if note: preview.append(note)
+        if points: preview.append("\n".join("- "+p for p in points))
+        if layout=="cover" and i==1:
+            rect(0,0,13.333,7.5,tint(.055))
+            rect(9.35,0,4,7.5,accent)
+            for j in range(3):
+                rect(8.7+j*.82,4.56-j*1.16,3.23,.82,[tint(.35),tint(.62),white][j])
+            box(.78,.6,7,.38,"B R I E F L Y    /    A I",14,accent,True)
+            box(.76,1.55,7.75,2.94,title,47,ink,True)
+            rect(.8,4.72,.82,.075,accent)
+            box(.8,5.04,7.5,1.53,note or " ".join(points),22,muted)
+            continue
+        rect(.74,.51,.46,.065,accent)
+        box(1.36,.36,7,.35,"BRIEFLY   /   AI",12,accent,True)
+        box(11.25,.36,1.34,.35,f"{i:02}   /   {len(pages):02}",12,muted,True,True)
+        box(.73,.87,11.85,1.24,title,34,ink,True)
+        if note:
+            box(.76,2.12,11.77,.74,note,18,muted)
+        top=3.08 if note else 2.42
+        height=6.88-top
+        vals=chart_values(item) if layout in ("bar","line") else None
+        if vals:
+            labels=list(map(clean,item["labels"]))
+            unit=clean(item.get("unit")) or title
+            preview.append("\n".join(f"- {x} — {y:g} {unit}" for x,y in zip(labels,vals)))
+            series=CategoryChartData()
+            series.categories=labels
+            fmt='#,##0.####' if any(x%1 for x in vals) else '#,##0'
+            if unit=="%": fmt+='"%"'
+            series.add_series(unit,vals,number_format=fmt)
+            trend=layout=="line"
+            typ=XL_CHART_TYPE.LINE_MARKERS if trend else XL_CHART_TYPE.BAR_CLUSTERED
+            if unit!="%": box(.78,top,11.55,.38,unit,15,accent,True)
+            chart=slide.shapes.add_chart(typ,Inches(.72),Inches(top+.43),Inches(11.8),Inches(height-.3),series).chart
+            chart.has_legend=False
+            chart.has_title=False
+            s=chart.series[0]
+            fill(s.format,accent)
+            if trend:
+                s.format.line.color.rgb=RGBColor.from_string(accent)
+                s.format.line.width=Pt(3)
+                s.marker.size=9
+                fill(s.marker.format,accent)
+            else:
+                chart.plots[0].gap_width=78
+                chart.category_axis.reverse_order=True
+            axis=chart.value_axis
+            axis.has_major_gridlines=False
+            axis.visible=False
+            spread=max(max(vals),0)-min(min(vals),0)
+            axis.maximum_scale=max(max(vals),0)+spread*.22
+            axis.minimum_scale=min(min(vals),0)-(spread*.18 if min(vals)<0 else 0)
+            cat=chart.category_axis
+            cat.tick_labels.font.size=Pt(15)
+            cat.tick_labels.font.color.rgb=RGBColor.from_string(ink)
+            cat.format.line.fill.background()
+            plot=chart.plots[0]
+            plot.has_data_labels=True
+            dl=plot.data_labels
+            dl.show_value=True
+            dl.number_format=fmt
+            dl.position=XL_LABEL_POSITION.ABOVE if trend else XL_LABEL_POSITION.OUTSIDE_END
+            dl.font.size=Pt(15)
+            dl.font.bold=True
+            dl.font.color.rgb=RGBColor.from_string(ink)
+            continue
+        head=item.get("headers") or []
+        rows=item.get("rows") or []
+        if layout=="table" and isinstance(head,list) and 2<=len(head)<=4 and 1<=len(rows)<=5 and all(isinstance(r,list) and len(r)==len(head) for r in rows):
+            grid=[head]+rows
+            table=slide.shapes.add_table(len(grid),len(head),Inches(.76),Inches(top),Inches(11.78),Inches(height)).table
+            for r,row in enumerate(grid):
+                preview.append(" | ".join(map(clean,row))+"  ")
+                for k,v in enumerate(row):
+                    cell=table.cell(r,k)
+                    cell.margin_left=cell.margin_right=Inches(.14)
+                    cell.margin_top=cell.margin_bottom=0
+                    cell.vertical_anchor=MSO_ANCHOR.MIDDLE
+                    fill(cell,accent if not r else tint(.095 if r%2 else .035))
+                    write(cell.text_frame,v,11.78/len(head)-.32,height/len(grid)-.06,19,white if not r else ink,not r or not k)
+            continue
+        if not points: points=[note or title]
+        if len(points)>4 or any(len(x)>175 for x in points):
+            raise ValueError("Please regenerate with up to four short points per slide.")
+        n=len(points)
+        cols=2 if n==4 else n
+        width=(11.83-.22*(cols-1))/cols
+        h=(height-.2)/2 if n==4 else height
+        for j,text in enumerate(points):
+            x=.75+(j%cols)*(width+.22)
+            y=top+(j//cols)*(h+.2)
+            rect(x,y,width,h,tint(.075))
+            rect(x,y,width,.055,accent)
+            compact=n==4
+            box(x+.23,y+.15,.63,.44,f"{j+1:02}",17,accent,True)
+            label,sep,detail=text.partition(" | ")
+            left=.92 if compact else .25
+            dy=.14 if compact else .83
+            room=width-left-.21
+            if sep and len(label)<40:
+                th=.47 if compact else .83
+                box(x+left,y+dy,room,th,label,21,ink,True)
+                dy+=th+.06
+            else: detail=text
+            box(x+left,y+dy,room,h-dy-.14,detail,18 if compact else 21,muted if sep else ink)
+    out=io.BytesIO()
     prs.save(out)
-    return "\n\n".join(preview), out.getvalue()
-
-
+    return "\n\n".join(preview),out.getvalue()
 SOURCES = {
     "Pasted text": ":material/content_paste: Paste text",
     "YouTube link": ":material/smart_display: YouTube",
@@ -564,7 +750,7 @@ def main():
                     state.source = source
                 raw = generate(key, model, state.source, task, lang, q)
                 result, ppt = (
-                    deck(raw) if task == "Prepare presentation" else (raw, None)
+                    deck(raw, state.source, kind, value) if task == "Prepare presentation" else (raw, None)
                 )
                 state.result = (settings, result, ppt)
         except (requests.RequestException, urllib3.exceptions.HTTPError, OSError):
