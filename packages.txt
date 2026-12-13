@@ -1,3 +1,9 @@
-tesseract-ocr
-tesseract-ocr-eng
-tesseract-ocr-urd
+streamlit>=1.43,<2
+requests>=2.32,<3
+urllib3>=2.3,<3
+beautifulsoup4>=4.12,<5
+youtube-transcript-api>=1.2.6,<2
+python-docx>=1.1,<2
+pypdf>=5,<10
+Pillow>=11,<14
+pypdfium2>=5.0,<6
