@@ -9,9 +9,6 @@ import urllib3
 from bs4 import BeautifulSoup
 from docx import Document
 from PIL import Image, ImageOps
-from pptx import Presentation
-from pptx.util import Inches, Pt
-from pptx.dml.color import RGBColor
 from pypdf import PdfReader
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -25,16 +22,7 @@ TASKS = {
     "Explain like I am five": "Use short, simple sentences and a clearly labelled everyday analogy.",
     "Extract important information": "Group key facts, names, numbers, dates, decisions and unresolved issues.",
     "Generate action points": "Make a Markdown table of actions, owners, deadlines and status. Mark missing fields as unspecified. Separate suggested actions from explicit assignments.",
-    "Prepare presentation": """Design 3–6 minimal slides matching the source tone and audience.
-Return only JSON {"theme":"technical","slides":[{"layout":"cover","title":"...","subtitle":"..."}]}.
-Choose theme business, technical, education, environment, creative, heritage, health or general.
-Start with a concise cover. Default every remaining slide to layout "text". An entirely text-only presentation is ideal for narrative documents, letters, policies, explanations, instructions and recommendations. Never add visuals for variety or decoration. Do not pad the deck.
-Each content slide has a short informative title (55 characters max) and bullets (1–3 short natural sentences, each under 105 characters). No forced headings. Keep these sentences meaningful even if a proposed visual is dropped. Do not repeat the title or use filler.
-Only depart from text if the reader needs to see a specific relationship that cannot be conveyed as clearly in one or two sentences. For each exception provide "purpose" as below and "evidence" as an exact contiguous excerpt from the supplied source, max 500 characters, showing that relationship. Do not translate the evidence. If unsure, use text.
-- table, purpose "multi_attribute_comparison": only for comparing at least two named alternatives on at least two shared attributes where precise lookup matters. Supply headers (3–4 strings) and rows (2–5 arrays of equal length, max 28 characters per cell). Never tabulate a simple list, facts, or a single comparison.
-- bar, purpose "category_comparison", or line, purpose "time_trend": only if the main point requires comparing 3–6 explicitly reported measurements with the same unit, in distinct categories or chronological periods respectively. Supply labels, values (JSON numbers in source order), and unit. Use 25 for 25%. No identifiers, unrelated figures, or invented values. A single change or two figures belong in text.
-- blocks, purpose "dependent_stages": only for 3–4 explicitly linked stages where order matters. Use bullets formatted as 'Stage | short detail' under 65 characters. Never use blocks for general points.
-Keep JSON keys, purpose, layout and theme in English. Translate visible text only. No markdown.""",
+    "Extract text (OCR)": "Return the source text unchanged.",
     "Generate questions and answers": "Write up to 8 distinct study questions with concise answers supported by the source.",
     "Translate into Urdu": "Translate the entire passage into natural Urdu script. Preserve structure, names and numbers. No summary or commentary.",
     "Ask questions about the content": "Answer the question from the source. Include a short supporting quote or available page or timestamp. If unsupported say so.",
@@ -186,7 +174,7 @@ def call(key, path, **kwargs):
     )
 
 
-def chat(key, model, content, slides=False, limit=2400):
+def chat(key, model, content, limit=2400):
     body = dict(
         model=model,
         messages=[
@@ -198,8 +186,6 @@ def chat(key, model, content, slides=False, limit=2400):
     )
     if model.startswith("openai/"):
         body.update(reasoning_effort="low", include_reasoning=False)
-    if slides:
-        body["response_format"] = {"type": "json_object"}
     choice = call(key, "chat/completions", json=body)["choices"][0]
     result = choice["message"].get("content")
     if not result or choice.get("finish_reason") == "length":
@@ -207,7 +193,124 @@ def chat(key, model, content, slides=False, limit=2400):
     return result.strip()
 
 
-def extract(kind, value, name, key):
+import shutil, subprocess, threading
+import pypdfium2 as pdfium
+
+OCR="Extract text (OCR)"
+
+
+@st.cache_resource
+def render_lock():
+    # PDFium is not thread-safe across concurrent Streamlit sessions.
+    return threading.Lock()
+
+
+def scan_text(image, language):
+    if not shutil.which("tesseract"):
+        raise ValueError("OCR engine missing. Add packages.txt next to app.py and reboot Streamlit.")
+    image=ImageOps.exif_transpose(image)
+    if "A" in image.getbands():
+        bg=Image.new("RGB",image.size,"white")
+        bg.paste(image,mask=image.getchannel("A"))
+        image=bg
+    image.thumbnail((3200,3200))
+    image=ImageOps.autocontrast(image.convert("L"))
+    text=recognize(image,language)
+    if "urd" in language and len(text)<80 and image.width>720 and not re.search(r"[ا-ی]",text):
+        smaller=image.resize((600,max(1,round(image.height*600/image.width))))
+        retry=recognize(smaller,language,True)
+        if re.search(r"[ا-ی]{3}",retry) and all(n in retry for n in re.findall(r"[0-9]+",text)):
+            return retry
+    return text
+
+
+def recognize(image,language,single_block=False):
+    buff=io.BytesIO()
+    image.save(buff,"PNG")
+    try:
+        result=subprocess.run(["tesseract","stdin","stdout","-l",language,"--dpi","300","--psm","6" if single_block else "3"],
+                              input=buff.getvalue(),capture_output=True,timeout=60,
+                              env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+    except subprocess.TimeoutExpired:
+        raise ValueError("OCR took too long. Try a smaller or clearer scan.") from None
+    if result.returncode or b"Failed loading language" in result.stderr:
+        raise ValueError("OCR language unavailable. Check packages.txt or select English for English scans.")
+    return result.stdout.decode("utf-8",errors="replace").strip()
+
+
+def raster(data,index):
+    with render_lock():
+        pdf=pdfium.PdfDocument(data)
+        try:
+            page=pdf[index]
+            scale=min(300/72,3200/max(page.get_size()))
+            bitmap=page.render(scale=scale,grayscale=True)
+            return bitmap.to_pil().copy()
+        finally:
+            pdf.close()
+
+
+def read_pdf(data,language,force,progress=None,issues=None):
+    pdf=PdfReader(io.BytesIO(data))
+    if pdf.is_encrypted:
+        raise ValueError("Please upload an unlocked PDF.")
+    total=len(pdf.pages)
+    if total>150:
+        raise ValueError("Split the PDF into sections of at most 150 pages.")
+    pages=[]
+    for i,page in enumerate(pdf.pages,1):
+        try:
+            native=(page.extract_text() or "").strip()
+        except Exception:
+            native=""
+        sparse=sum(c.isalnum() for c in native)<100
+        try:
+            objects=page["/Resources"].get_object().get("/XObject",{})
+            objects=objects.get_object() if hasattr(objects,"get_object") else objects
+            images=any(o.get_object().get("/Subtype") in ("/Image","/Form") for o in objects.values())
+        except Exception:
+            images=True
+        use_scan=force or not native or (sparse and images) or "\ufffd" in native
+        if progress:
+            progress(i,total,use_scan)
+        text=native
+        if use_scan:
+            try:
+                scanned=scan_text(raster(data,i-1),language)
+            except Exception as exc:
+                if isinstance(exc,ValueError) and str(exc).startswith("OCR "):
+                    raise ValueError(f"Page {i}: {exc}") from exc
+                scanned=""
+            if scanned and (force or not native or len(scanned)>=len(native) or "\ufffd" in native):
+                text=scanned
+            elif issues is not None and not scanned:
+                issues.append(str(i))
+        if text:
+            pages.append(f"[Page {i}]\n{text}")
+    if not pages:
+        raise ValueError("OCR found no readable text. Check scan clarity, orientation and language.")
+    return "\n\n".join(pages)
+
+
+def word_copy(text):
+    from docx.oxml import OxmlElement
+    doc=Document()
+    for j,part in enumerate(re.split(r"(?m)^\[Page \d+\]\s*\n",text)):
+        if not part.strip():
+            continue
+        if len(doc.paragraphs):
+            doc.add_page_break()
+        for line in part.strip().splitlines():
+            line=re.sub(r"[\x00-\x08\x0b-\x1f]","",line)
+            p=doc.add_paragraph(line)
+            if re.search(r"[\u0600-\u06ff]",line):
+                p._p.get_or_add_pPr().append(OxmlElement("w:bidi"))
+    out=io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+def extract(kind, value, name, key, language="eng+urd", force=False, ocr=False, progress=None, issues=None):
     if kind == "Pasted text":
         return value
     if kind == "Website link":
@@ -218,22 +321,7 @@ def extract(kind, value, name, key):
         raise ValueError("Please upload a file under 24 MB.")
     stream = io.BytesIO(value)
     if kind == "PDF document":
-        pdf = PdfReader(stream)
-        if pdf.is_encrypted:
-            raise ValueError("Please upload an unlocked PDF.")
-        if len(pdf.pages) > 150:
-            raise ValueError("Split the PDF into sections of at most 150 pages.")
-        pages = []
-        for i, page in enumerate(pdf.pages, 1):
-            content = (page.extract_text() or "").strip()
-            if content:
-                pages.append(f"[Page {i}]\n{content}")
-        if pages and len(pages) < len(pdf.pages):
-            pages.insert(
-                0,
-                f"[Warning: {len(pdf.pages)-len(pages)} pages without readable text were skipped.]",
-            )
-        return "\n".join(pages)
+        return read_pdf(value,language,force,progress,issues)
     if kind == "Word document":
         with zipfile.ZipFile(stream) as z:
             if sum(x.file_size for x in z.infolist()) > 80_000_000:
@@ -257,6 +345,8 @@ def extract(kind, value, name, key):
     im = Image.open(stream)
     if im.width * im.height > 30_000_000:
         raise ValueError("Resize the image to under 30 megapixels.")
+    if ocr:
+        return scan_text(im,language)
     im = ImageOps.exif_transpose(im).convert("RGBA")
     im.thumbnail((1800, 1800))
     canvas = Image.new("RGB", im.size, "white")
@@ -332,268 +422,10 @@ def generate(key, model, source, task, language, q):
     return run(
         instruction + " Write in " + language + ".",
         source,
-        slides=task == "Prepare presentation",
         limit=3200,
     )
 
 
-from pptx.chart.data import CategoryChartData
-from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
-from collections import Counter
-import math, textwrap, colorsys
-
-
-def document_colour(kind, value):
-    """Best-effort colour hint, independent of content extraction."""
-    counts = Counter()
-    try:
-        if kind == "PDF document":
-            reader = PdfReader(io.BytesIO(value))
-            for page in reader.pages[:3]:
-                stream = page.get_contents()
-                if stream:
-                    for args, op in stream.operations:
-                        if op in (b"rg", b"RG") and len(args)==3:
-                            counts[tuple(round(float(x)*255) for x in args)] += 1
-        elif kind == "Word document":
-            with zipfile.ZipFile(io.BytesIO(value)) as z:
-                for f in ["word/document.xml","word/styles.xml"]:
-                    if f in z.namelist():
-                        for c in re.findall(rb'(?:w:color w:val|w:fill)="([a-fA-F0-9]{6})"',z.read(f)):
-                            counts[tuple(bytes.fromhex(c.decode()))] += 1
-        elif kind == "Image":
-            img=Image.open(io.BytesIO(value))
-            img.thumbnail((150,150))
-            for n,c in img.convert("RGB").quantize(12).convert("RGB").getcolors():
-                counts[c]+=n
-        for rgb,_ in counts.most_common():
-            if min(rgb)<0 or max(rgb)>255 or max(rgb)-min(rgb)<45:
-                continue
-            h,l,s=colorsys.rgb_to_hls(*(x/255 for x in rgb))
-            if .15<l<.85:
-                return "".join(f"{round(v*255):02X}" for v in colorsys.hls_to_rgb(h,.43 if h>.56 else .32,min(.82,s)))
-    except Exception:
-        pass
-    return None
-
-
-def deck(raw, source="", kind="", value=None):
-    data=json.loads(raw)
-    pages=data["slides"]
-    if not isinstance(pages,list) or not 1<=len(pages)<=10:
-        raise ValueError("Please generate the slides again.")
-    accent=document_colour(kind,value) or {
-        "environment":"087959","health":"007773","education":"5542CA",
-        "business":"2458AB","technical":"08689E","creative":"A33161",
-        "heritage":"98491C"}.get(str(data.get("theme")),"5241CE")
-    def tint(amount):
-        return "".join(f"{round(255*(1-amount)+v*amount):02X}" for v in bytes.fromhex(accent))
-    ink,white,muted="14223C","FFFFFF","485972"
-    prs=Presentation()
-    prs.slide_width,prs.slide_height=Inches(13.333),Inches(7.5)
-    preview=[]
-    def clean(v):
-        return " ".join(str(v or "").split()) if v!=0 else "0"
-    def fill(obj,col):
-        obj.fill.solid()
-        obj.fill.fore_color.rgb=RGBColor.from_string(col)
-    def rect(x,y,w,h,c):
-        r=slide.shapes.add_shape(MSO_SHAPE.RECTANGLE,*map(Inches,(x,y,w,h)))
-        fill(r,c)
-        r.line.fill.background()
-        r.shadow.inherit=False
-        for effect in r._element.xpath("./p:style/a:effectRef"):
-            effect.set("idx","0")
-    def write(frame,text,w,h,sz,c,bold=False,centre=False):
-        text=clean(text)
-        rtl=bool(re.search(r"[\u0600-\u06ff]",text))
-        while sz>10:
-            lines=textwrap.wrap(text,max(1,int(w*72/(sz*(.64 if bold else .57)))))
-            if len(lines)*sz*(1.68 if rtl else 1.3)<=h*72: break
-            sz-=1
-        frame.clear()
-        frame.word_wrap=True
-        frame.vertical_anchor=MSO_ANCHOR.MIDDLE
-        p=frame.paragraphs[0]
-        p.text=text
-        p.alignment=PP_ALIGN.CENTER if centre else PP_ALIGN.RIGHT if rtl else PP_ALIGN.LEFT
-        if rtl: p._p.get_or_add_pPr().set("rtl","1")
-        p.font.name="Arial" if rtl else "Calibri"
-        p.font.size=Pt(sz)
-        p.font.bold=bold
-        p.font.color.rgb=RGBColor.from_string(c)
-        p.space_before=p.space_after=Pt(0)
-    def box(x,y,w,h,text,sz,c=ink,bold=False,centre=False):
-        f=slide.shapes.add_textbox(*map(Inches,(x,y,w,h))).text_frame
-        f.margin_left=f.margin_top=f.margin_bottom=f.margin_right=0
-        write(f,text,w,h,sz,c,bold,centre)
-    def chart_values(item):
-        labels=item.get("labels")
-        nums=item.get("values")
-        if not isinstance(labels,list) or not isinstance(nums,list) or not 3<=len(nums)==len(labels)<=6:
-            return None
-        try:
-            vals=[float(str(n).replace(",","").strip().rstrip("%")) for n in nums]
-            if not any(vals) or not all(math.isfinite(n) and abs(n)<1e15 for n in vals): return None
-            # Reject numbers absent from the source, allowing thousands separators.
-            if len(set(vals))<2 or not clean(item.get("unit")): return None
-            if len(set(clean(x).casefold() for x in labels))!=len(labels): return None
-            if any(n not in numbers for n in vals): return None
-            local=[float(x.replace("−","-")) for x in re.findall(r"[-+−]?\d+(?:\.\d+)?",re.sub(r"(?<=\d),(?=\d{3}\b)","",evidence))]
-            for v in vals:
-                if v not in local: return None
-                local.remove(v)
-            if any(not clean(x) or len(clean(x))>32 for x in labels): return None
-            return vals
-        except (TypeError,ValueError):
-            return None
-    numbers=set()
-    for n in re.findall(r"[-+−]?\d+(?:\.\d+)?",re.sub(r"(?<=\d),(?=\d{3}\b)","",source)):
-        numbers.add(float(n.replace("−","-")))
-    normalized_source=clean(source).casefold()
-    for i,item in enumerate(pages,1):
-        title=clean(item.get("title"))
-        if not title or len(title)>115: raise ValueError("Please regenerate with shorter slide titles.")
-        layout=item.get("layout","text")
-        # A suggested visual must pass a second check against the original input.
-        if layout not in ("cover","text"):
-            evidence=clean(item.get("evidence"))
-            purpose={"table":"multi_attribute_comparison","bar":"category_comparison",
-                     "line":"time_trend","blocks":"dependent_stages"}.get(layout)
-            if (not purpose or item.get("purpose")!=purpose or len(evidence)<10
-                    or evidence.casefold() not in normalized_source):
-                layout="text"
-        points=[clean(v) for v in (item.get("bullets") or []) if clean(v)]
-        note=clean(item.get("subtitle") or item.get("takeaway"))
-        slide=prs.slides.add_slide(prs.slide_layouts[6])
-        fill(slide.background,white)
-        preview.append("## "+title)
-        if note: preview.append(note)
-
-        if layout=="cover" and i==1:
-            rect(0,0,13.333,7.5,tint(.055))
-            rect(9.35,0,4,7.5,accent)
-            for j in range(3):
-                rect(8.7+j*.82,4.56-j*1.16,3.23,.82,[tint(.35),tint(.62),white][j])
-            box(.78,.6,7,.38,"B R I E F L Y    /    A I",14,accent,True)
-            box(.76,1.55,7.75,2.94,title,47,ink,True)
-            rect(.8,4.72,.82,.075,accent)
-            box(.8,5.04,7.5,1.53,note or " ".join(points),22,muted)
-            continue
-        rect(.74,.51,.46,.065,accent)
-        box(1.36,.36,7,.35,"BRIEFLY   /   AI",12,accent,True)
-        box(11.25,.36,1.34,.35,f"{i:02}   /   {len(pages):02}",12,muted,True,True)
-        box(.73,.87,11.85,1.24,title,34,ink,True)
-        if note:
-            box(.76,2.12,11.77,.74,note,18,muted)
-        top=3.08 if note else 2.42
-        height=6.88-top
-        vals=chart_values(item) if layout in ("bar","line") else None
-        if vals:
-            labels=list(map(clean,item["labels"]))
-            unit=clean(item.get("unit")) or title
-            preview.append("\n".join(f"- {x} — {y:g} {unit}" for x,y in zip(labels,vals)))
-            series=CategoryChartData()
-            series.categories=labels
-            fmt='#,##0.####' if any(x%1 for x in vals) else '#,##0'
-            if unit=="%": fmt+='"%"'
-            series.add_series(unit,vals,number_format=fmt)
-            trend=layout=="line"
-            typ=XL_CHART_TYPE.LINE_MARKERS if trend else XL_CHART_TYPE.BAR_CLUSTERED
-            if unit!="%": box(.78,top,11.55,.38,unit,15,accent,True)
-            chart=slide.shapes.add_chart(typ,Inches(.72),Inches(top+.43),Inches(11.8),Inches(height-.3),series).chart
-            chart.has_legend=False
-            chart.has_title=False
-            s=chart.series[0]
-            fill(s.format,accent)
-            if trend:
-                s.format.line.color.rgb=RGBColor.from_string(accent)
-                s.format.line.width=Pt(3)
-                s.marker.size=9
-                fill(s.marker.format,accent)
-            else:
-                chart.plots[0].gap_width=78
-                chart.category_axis.reverse_order=True
-            axis=chart.value_axis
-            axis.has_major_gridlines=False
-            axis.visible=False
-            spread=max(max(vals),0)-min(min(vals),0)
-            axis.maximum_scale=max(max(vals),0)+spread*.22
-            axis.minimum_scale=min(min(vals),0)-(spread*.18 if min(vals)<0 else 0)
-            cat=chart.category_axis
-            cat.tick_labels.font.size=Pt(15)
-            cat.tick_labels.font.color.rgb=RGBColor.from_string(ink)
-            cat.format.line.fill.background()
-            plot=chart.plots[0]
-            plot.has_data_labels=True
-            dl=plot.data_labels
-            dl.show_value=True
-            dl.number_format=fmt
-            dl.position=XL_LABEL_POSITION.ABOVE if trend else XL_LABEL_POSITION.OUTSIDE_END
-            dl.font.size=Pt(15)
-            dl.font.bold=True
-            dl.font.color.rgb=RGBColor.from_string(ink)
-            continue
-        head=item.get("headers") or []
-        rows=item.get("rows") or []
-        if layout=="table" and isinstance(head,list) and 3<=len(head)<=4 and isinstance(rows,list) and 2<=len(rows)<=5 and all(isinstance(r,list) and len(r)==len(head) and all(0<len(clean(c))<=35 for c in r) for r in rows) and len({clean(r[0]).casefold() for r in rows})==len(rows) and len({clean(c).casefold() for c in head})==len(head):
-            grid=[head]+rows
-            table=slide.shapes.add_table(len(grid),len(head),Inches(.76),Inches(top),Inches(11.78),Inches(height)).table
-            for r,row in enumerate(grid):
-                preview.append(" | ".join(map(clean,row))+"  ")
-                for k,v in enumerate(row):
-                    cell=table.cell(r,k)
-                    cell.margin_left=cell.margin_right=Inches(.14)
-                    cell.margin_top=cell.margin_bottom=0
-                    cell.vertical_anchor=MSO_ANCHOR.MIDDLE
-                    fill(cell,accent if not r else tint(.095 if r%2 else .035))
-                    write(cell.text_frame,v,11.78/len(head)-.32,height/len(grid)-.06,19,white if not r else ink,not r or not k)
-            continue
-        if not points:
-            if note: continue
-            raise ValueError("A slide lacked supporting text. Please generate again.")
-        if len(points)>4 or any(len(x)>175 for x in points):
-            raise ValueError("Please regenerate with up to four short points per slide.")
-        n=len(points)
-        preview.append("\n".join("- "+p.replace(" | "," — ") for p in points))
-        if layout!="blocks" or n not in (3,4) or not all(" | " in p and len(p)<=75 for p in points):
-            # Whitespace and typography alone for ordinary content.
-            row_height=min(1.42,height/n)
-            for j,text in enumerate(points):
-                line=text.replace(" | "," — ")
-                rtl=bool(re.search(r"[\u0600-\u06ff]",line))
-                if n==1:
-                    box(.76,top+.12,11.45,2.35,line,28,ink)
-                else:
-                    y=top+j*row_height
-                    box(12.25 if rtl else .76,y,.28,row_height,"•",23,accent,True,True)
-                    box(.76 if rtl else 1.18,y,11.34,row_height,line,22,ink)
-            continue
-        cols=2 if n==4 else n
-        width=(11.83-.22*(cols-1))/cols
-        h=(height-.2)/2 if n==4 else height
-        for j,text in enumerate(points):
-            x=.75+(j%cols)*(width+.22)
-            y=top+(j//cols)*(h+.2)
-            rect(x,y,width,h,tint(.075))
-            rect(x,y,width,.055,accent)
-            compact=n==4
-            box(x+.23,y+.15,.63,.44,f"{j+1:02}",17,accent,True)
-            label,sep,detail=text.partition(" | ")
-            left=.92 if compact else .25
-            dy=.14 if compact else .83
-            room=width-left-.21
-            if sep and len(label)<40:
-                th=.47 if compact else .83
-                box(x+left,y+dy,room,th,label,21,ink,True)
-                dy+=th+.06
-            else: detail=text
-            box(x+left,y+dy,room,h-dy-.14,detail,18 if compact else 21,muted if sep else ink)
-    out=io.BytesIO()
-    prs.save(out)
-    return "\n\n".join(preview),out.getvalue()
 SOURCES = {
     "Pasted text": ":material/content_paste: Paste text",
     "YouTube link": ":material/smart_display: YouTube",
@@ -608,7 +440,7 @@ OUTPUTS = {
     "Explain like I am five": ":material/lightbulb: Explain like I’m 5",
     "Extract important information": ":material/key: Extract key facts",
     "Generate action points": ":material/checklist: Action points",
-    "Prepare presentation": ":material/co_present: Create slides",
+    "Extract text (OCR)": ":material/document_scanner: Extract text (OCR)",
     "Generate questions and answers": ":material/quiz: Generate Q&A",
     "Translate into Urdu": ":material/translate: Translate to Urdu",
     "Ask questions about the content": ":material/forum: Ask a question",
@@ -724,7 +556,7 @@ def main():
                 )
             if kind == "PDF document":
                 st.caption(
-                    "Text PDFs only. Upload scanned pages individually as images."
+                    "Digital, scanned and mixed PDFs · Up to 150 pages · Scans take longer."
                 )
             value = file.getvalue() if file else b""
             if file:
@@ -738,34 +570,37 @@ def main():
             if task.startswith("Ask")
             else ""
         )
-        a, b = st.columns(2)
-        lang = a.selectbox(
-            "Output language",
-            (
-                ["Urdu"]
-                if task.startswith("Translate")
-                else ["English", "Urdu", "Roman Urdu"]
-            ),
-        )
-        model = b.selectbox("Groq model", ["openai/gpt-oss-20b", "openai/gpt-oss-120b"])
-        st.caption(
-            "Groq processes your content. Share only authorized material. Long inputs may take several calls."
-        )
-        go = st.button(
-            "Generate  →",
-            type="primary",
-            use_container_width=True,
-            disabled=not (key and value and (q or not task.startswith("Ask"))),
-        )
+        ocr=task==OCR
+        language="eng+urd"
+        force=False
+        if kind=="PDF document" or (ocr and kind=="Image"):
+            with st.expander("OCR settings",expanded=ocr):
+                choices={"English + Urdu":"eng+urd","English":"eng","Urdu":"urd"}
+                language=choices[st.selectbox("Scan language",list(choices))]
+                if kind=="PDF document":
+                    force=st.checkbox("Force OCR on every page",help="Use if automatic extraction misses text or the PDF has a faulty text layer.")
+        if ocr:
+            lang,model="Original","OCR"
+            st.caption("Get editable text in the original language. PDFs and images use server-side OCR. Other sources return extracted text or a transcript.")
+        else:
+            a,b=st.columns(2)
+            lang=a.selectbox("Output language",["Urdu"] if task.startswith("Translate") else ["English","Urdu","Roman Urdu"])
+            model=b.selectbox("Groq model",["openai/gpt-oss-20b","openai/gpt-oss-120b"])
+        needs_key=not ocr or kind=="Audio recording"
+        if needs_key:
+            st.caption("Groq processes your content. Share only authorized material. Long inputs may take several calls.")
+        go=st.button("Extract text  →" if ocr else "Generate  →",type="primary",use_container_width=True,
+                     disabled=not ((key or not needs_key) and value and (q or not task.startswith("Ask"))))
     state = st.session_state
     identity = (
-        kind,
+        kind, language, force, ocr and kind=="Image",
         hashlib.sha256(
             value if isinstance(value, bytes) else value.encode()
         ).hexdigest(),
     )
     if state.get("identity") != identity:
         state.identity = identity
+        state.issues=[]
         state.pop("source", None)
         state.pop("result", None)
     settings = (task, q, lang, model)
@@ -774,17 +609,21 @@ def main():
         try:
             with st.spinner("Reading your source and preparing the result…"):
                 if not state.get("source"):
-                    source = extract(kind, value, name, key).strip()
+                    bar=st.progress(0) if kind=="PDF document" else None
+                    def progress(i,total,scan):
+                        bar.progress((i-1)/total,text=f"{'Scanning' if scan else 'Reading'} page {i} of {total}")
+                    state.issues=[]
+                    try:
+                        source=extract(kind,value,name,key,language,force,ocr,progress if bar else None,state.issues).strip()
+                    finally:
+                        if bar is not None: bar.empty()
                     if not source:
                         raise ValueError(
                             "No readable text. Try an image of the page or paste the text."
                         )
                     state.source = source
-                raw = generate(key, model, state.source, task, lang, q)
-                result, ppt = (
-                    deck(raw, state.source, kind, value) if task == "Prepare presentation" else (raw, None)
-                )
-                state.result = (settings, result, ppt)
+                result=state.source if ocr else generate(key,model,state.source,task,lang,q)
+                state.result=(settings,result)
         except (requests.RequestException, urllib3.exceptions.HTTPError, OSError):
             st.error(
                 "Could not connect or read the file. Check the input and try again."
@@ -797,7 +636,9 @@ def main():
             st.error(
                 "Unable to process this source. Try a smaller file or paste the text."
             )
-    if state.get("source"):
+    if state.get("issues"):
+        st.warning("OCR found no usable text on these pages. Only existing text, if any, was used: "+", ".join(state.issues))
+    if state.get("source") and (not ocr or kind.endswith("link")):
         with st.expander("Check extracted content"):
             st.text(state.source[:12000])
             st.download_button(
@@ -808,7 +649,14 @@ def main():
                 state.pop("result", None)
                 st.rerun()
     if state.get("result") and state.result[0] == settings:
-        _, result, ppt = state.result
+        _,result=state.result
+        if ocr:
+            st.subheader("Extracted text")
+            st.caption("Check names, dates and figures against the original. Word downloads preserve text, not the original layout.")
+            edited=st.text_area("Review or edit before downloading",result,height=360,key="edit_"+hashlib.sha256(result.encode()).hexdigest())
+            st.download_button("Download Word",word_copy(edited),"Briefly-OCR.docx","application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            st.download_button("Download text",edited,"Briefly-OCR.txt","text/plain")
+            return
         st.subheader("Your result")
         if len(state.source) > 8000 and not task.startswith("Translate"):
             st.caption(
@@ -824,13 +672,6 @@ def main():
             )
         else:
             st.markdown(re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", result))
-        if ppt:
-            st.download_button(
-                "Download PowerPoint",
-                ppt,
-                "Briefly-AI.pptx",
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            )
         st.download_button("Download text", result, "Briefly-AI.txt", "text/plain")
 
 
